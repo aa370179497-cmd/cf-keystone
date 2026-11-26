@@ -1,0 +1,13 @@
+# 本地配置，含 UUID 等敏感值，绝不进仓库
+wrangler.toml
+.dev.vars
+.env
+.env.*
+
+# 依赖与构建
+node_modules/
+.wrangler/
+dist/
+
+# 系统杂项
+.DS_Store
