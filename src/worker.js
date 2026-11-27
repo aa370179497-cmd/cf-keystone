@@ -1,17 +1,25 @@
-// cf-keystone — 自用 Cloudflare Workers 代理微内核（MVP）
-// 协议：VLESS over WebSocket + TLS（由 Cloudflare 终止）
-// 设计原则：
-//   1. 不依赖任何 API Token，手动部署，配置只走环境变量
-//   2. 优选 IP 写死在环境变量里，绝不自动切换（杜绝出口乱跳）
-//   3. UUID 是唯一的钥匙；可选 WS_PATH 把入口藏起来防扫描
+// cf-keystone v0.2.0（2026-11-28 发布：PROXYIP 中转兜底，线上实测通过）
+// 在 v0.1.1 基础上新增：可选 PROXYIP 中转兜底，专治「目标站在 Cloudflare 自家
+// 网络上时，直连回程零字节」的问题。
 //
-// 环境变量：
-//   UUID           必填，本人的 UUID，同时也是订阅路径 /<UUID>
-//   WS_PATH        可选，WebSocket 入口路径，如 /my-secret-path；不填则任意路径可连
-//   PREFERRED_IPS  可选，逗号分隔的优选 IP/域名列表，用于生成订阅；不填则用当前域名
-//   SUB_NAME       可选，订阅里节点名前缀，默认 cf-keystone
+// 实测依据（2026-11-28 01:25，本地探针经线上节点实测）：
+//   google:80 正常回 4098 字节；x.com / chatgpt.com / iptest.us 的 443 端口
+//   一律只回 VLESS 响应头 2 字节、随即关闭、回程正文 0 字节，耗时约 0.3 秒。
+//   => 封锁在「读」这一侧发作：连接能建立、首包能发出，只是读不到任何数据。
+//   => 兜底触发点：直连流结束/出错且回程字节数 == 0 时，改走中转重连并重发首包。
+//   （与 edgetunnel 系成熟实现的「无数据重试」判据一致。）
 //
-// 已知限制（MVP）：仅 TCP（命令 1）；UDP 后续版本再加，客户端请用远程 DNS/DoH。
+// 环境变量（新增 PROXYIP，其余同 v0.1.1）：
+//   UUID           必填
+//   WS_PATH        可选
+//   PREFERRED_IPS  可选，仅用于订阅生成
+//   SUB_NAME       可选
+//   PROXYIP        可选，中转地址：host / host:port / [ipv6]:port / 裸IPv6，
+//                  支持 {colo} 占位符（替换为本次请求落地的 CF 机房代码）；
+//                  不带端口时用目标端口。不设置 = 行为与 v0.1.1 完全一致。
+//
+// 注意：走中转时，中转机能看到目标地址与流量元数据（TLS 正文仍是端到端加密）。
+// 用谁的中转是部署者的决定；本代码只提供接口。
 
 import { connect } from 'cloudflare:sockets';
 
@@ -24,27 +32,24 @@ export default {
 
     const url = new URL(request.url);
 
-    // WebSocket 入口
     if (request.headers.get('Upgrade') === 'websocket') {
       if (env.WS_PATH && url.pathname !== env.WS_PATH) {
         return new Response('Not Found', { status: 404 });
       }
-      return handleWebSocket(request, uuid);
+      return handleWebSocket(request, uuid, env);
     }
 
-    // 订阅：GET /<UUID>
     if (url.pathname === '/' + uuid) {
       return new Response(buildSubscription(request, env, uuid), {
         headers: { 'content-type': 'text/plain; charset=utf-8' },
       });
     }
 
-    // 其余路径一律装普通站点，不暴露任何信息
     return new Response('OK', { status: 200 });
   },
 };
 
-// ---------- 订阅生成 ----------
+// ---------- 订阅生成（与 v0.1.1 相同） ----------
 
 function buildSubscription(request, env, uuid) {
   const host = new URL(request.url).hostname;
@@ -56,7 +61,6 @@ function buildSubscription(request, env, uuid) {
   const pathParam = env.WS_PATH ? `&path=${encodeURIComponent(env.WS_PATH)}` : '&path=%2F';
 
   const links = endpoints.map((ep, i) => {
-    // IPv6 地址在 URL 里要加方括号
     const epHost = ep.includes(':') && !ep.startsWith('[') ? `[${ep}]` : ep;
     return (
       `vless://${uuid}@${epHost}:443?encryption=none&security=tls` +
@@ -65,31 +69,76 @@ function buildSubscription(request, env, uuid) {
     );
   });
 
-  // 通用订阅格式：每行一条链接，整体 base64
   return btoa(links.join('\n'));
+}
+
+// ---------- PROXYIP 解析 ----------
+
+function parseProxyIP(raw, targetPort, colo) {
+  if (!raw) return null;
+  let s = String(raw).trim();
+  if (!s) return null;
+  if (s.includes('{colo}')) {
+    if (!colo) return null; // 拿不到机房代码就不用猜
+    s = s.replaceAll('{colo}', colo);
+  }
+  // [ipv6]:port
+  if (s.startsWith('[')) {
+    const end = s.indexOf(']');
+    if (end > 0) {
+      const host = s.slice(1, end);
+      const rest = s.slice(end + 1);
+      if (rest.startsWith(':')) {
+        const p = parseInt(rest.slice(1), 10);
+        if (p > 0 && p <= 65535) return { host, port: p };
+      }
+      return { host, port: targetPort };
+    }
+  }
+  // 裸 IPv6（多个冒号且没有端口语义）
+  const firstColon = s.indexOf(':');
+  const lastColon = s.lastIndexOf(':');
+  if (firstColon !== -1 && firstColon !== lastColon) {
+    // 形如 host:port 的域名/IPv4 不会有两个以上冒号；两个以上按裸 IPv6 处理，
+    // 但末段是纯数字且前面只有一段时是 host:port
+    const tail = s.slice(lastColon + 1);
+    const head = s.slice(0, lastColon);
+    if (/^\d+$/.test(tail) && !head.includes(':')) {
+      const p = parseInt(tail, 10);
+      if (p > 0 && p <= 65535) return { host: head, port: p };
+    }
+    return { host: s, port: targetPort };
+  }
+  if (firstColon !== -1) {
+    const host = s.slice(0, firstColon);
+    const p = parseInt(s.slice(firstColon + 1), 10);
+    if (host && p > 0 && p <= 65535) return { host, port: p };
+    return { host: s, port: targetPort };
+  }
+  return { host: s, port: targetPort };
 }
 
 // ---------- WebSocket / VLESS 处理 ----------
 
-function handleWebSocket(request, uuid) {
+function handleWebSocket(request, uuid, env) {
   const pair = new WebSocketPair();
   const [client, server] = Object.values(pair);
   server.accept();
 
   const earlyData = request.headers.get('sec-websocket-protocol') || '';
   const uuidBytes = uuidToBytes(uuid);
+  const colo = request.cf && request.cf.colo ? String(request.cf.colo) : null;
 
-  processVless(server, earlyData, uuidBytes).catch(() => {
+  processVless(server, earlyData, uuidBytes, env, colo).catch(() => {
     try { server.close(1011, 'internal error'); } catch (_) {}
   });
 
   return new Response(null, { status: 101, webSocket: client });
 }
 
-async function processVless(ws, earlyDataB64, uuidBytes) {
+async function processVless(ws, earlyDataB64, uuidBytes, env, colo) {
   const reader = wsToReader(ws, earlyDataB64);
 
-  // 累积字节直到能完整解析 VLESS 头
   let buffer = new Uint8Array(0);
   async function fill(minBytes) {
     while (buffer.length < minBytes) {
@@ -109,7 +158,7 @@ async function processVless(ws, earlyDataB64, uuidBytes) {
   await fill(cmdIndex + 1);
   const command = buffer[cmdIndex];
   if (command !== 1) {
-    throw new Error('only TCP (command=1) is supported in MVP');
+    throw new Error('only TCP (command=1) is supported');
   }
 
   await fill(cmdIndex + 4);
@@ -140,47 +189,107 @@ async function processVless(ws, earlyDataB64, uuidBytes) {
   }
 
   const firstPayload = buffer.subarray(addrIndex);
+  const relay = parseProxyIP(env.PROXYIP, port, colo);
 
-  // 连接目标
-  const remote = connect({ hostname: host, port });
-  const writer = remote.writable.getWriter();
-  if (firstPayload.length) await writer.write(firstPayload);
+  // 当前远端连接（可被兜底替换）
+  const state = {
+    writerPromise: null,
+    closed: false,
+  };
+  function attach(socket) {
+    const writer = socket.writable.getWriter();
+    state.writerPromise = Promise.resolve(writer);
+    return writer;
+  }
+  async function writeToRemote(chunk) {
+    const writer = await state.writerPromise;
+    await writer.write(chunk);
+  }
 
-  // 回 VLESS 响应头
-  ws.send(new Uint8Array([version, 0]));
-
-  // 远端 -> 客户端
-  const remoteToWs = remote.readable.pipeTo(
-    new WritableStream({
-      write(chunk) {
-        if (ws.readyState === 1) ws.send(chunk);
-      },
-      close() {
-        try { ws.close(); } catch (_) {}
-      },
-    })
-  );
-
-  // 客户端后续数据 -> 远端
+  // 客户端后续数据 -> 远端（后台跑，写向当前连接）
   const wsToRemote = (async () => {
     try {
       for (;;) {
         const chunk = await reader.read();
         if (chunk === null) break;
-        await writer.write(chunk);
+        try {
+          await writeToRemote(chunk);
+        } catch (_) {
+          // 远端正在切换/已断：丢弃这一片，等待兜底接管（握手阶段客户端
+          // 在收到服务端数据前基本不会续发，风险与成熟实现相同）
+        }
       }
     } catch (_) {
-      // 连接结束或出错，落到 finally 收尾
     } finally {
-      try { await writer.close(); } catch (_) {}
+      state.closed = true;
+      try {
+        const writer = await state.writerPromise;
+        await writer.close();
+      } catch (_) {}
       try { ws.close(); } catch (_) {}
     }
   })();
 
-  await Promise.race([remoteToWs, wsToRemote]).catch(() => {});
+  // 远端 -> 客户端，返回实际送达的字节数
+  async function pumpRemote(socket) {
+    let delivered = 0;
+    try {
+      const r = socket.readable.getReader();
+      for (;;) {
+        const { done, value } = await r.read();
+        if (done) break;
+        if (value && value.byteLength) {
+          delivered += value.byteLength;
+          if (ws.readyState === 1) ws.send(value);
+          else break;
+        }
+      }
+    } catch (_) {
+      // 读出错按流结束处理，字节数说了算
+    }
+    return delivered;
+  }
+
+  async function dial(targetHost, targetPortNum) {
+    const socket = connect({ hostname: targetHost, port: targetPortNum });
+    const writer = attach(socket);
+    if (firstPayload.length) await writer.write(firstPayload);
+    return socket;
+  }
+
+  // 先直连
+  let socket = null;
+  let directFailed = false;
+  try {
+    socket = await dial(host, port);
+  } catch (_) {
+    directFailed = true;
+  }
+
+  // 回 VLESS 响应头
+  ws.send(new Uint8Array([version, 0]));
+
+  let delivered = 0;
+  if (socket) {
+    delivered = await pumpRemote(socket);
+  }
+
+  // 兜底判据：直连一个正文字节都没送回来，且配置了中转
+  if ((directFailed || delivered === 0) && relay && !state.closed) {
+    try {
+      const relaySocket = await dial(relay.host, relay.port);
+      delivered = await pumpRemote(relaySocket);
+    } catch (_) {
+      // 中转也失败，落到收尾
+    }
+  }
+
+  try { ws.close(); } catch (_) {}
+  await wsToRemote.catch(() => {});
 }
 
 // 把 WebSocket 消息（含 early data）包装成一个简单的异步读取器
+// （与 v0.1.1 相同，含 Blob -> 字节的修复）
 function wsToReader(ws, earlyDataB64) {
   const queue = [];
   let waiting = null;
@@ -189,14 +298,11 @@ function wsToReader(ws, earlyDataB64) {
   if (earlyDataB64) {
     try {
       queue.push(base64urlToBytes(earlyDataB64));
-    } catch (_) {
-      // early data 解码失败就忽略，后续消息里通常还有完整头
-    }
+    } catch (_) {}
   }
 
   ws.addEventListener('message', async (event) => {
     let data = event.data;
-    // 注意：新版 Workers 运行时里，二进制消息的 event.data 是 Blob，必须先转字节
     try {
       if (typeof data === 'string') data = new TextEncoder().encode(data);
       else if (typeof Blob !== 'undefined' && data instanceof Blob) {
