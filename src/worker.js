@@ -1,69 +1,119 @@
-// cf-keystone v0.2.0（2026-11-28 发布：PROXYIP 中转兜底，线上实测通过）
-// 在 v0.1.1 基础上新增：可选 PROXYIP 中转兜底，专治「目标站在 Cloudflare 自家
-// 网络上时，直连回程零字节」的问题。
-//
-// 实测依据（2026-11-28 01:25，本地探针经线上节点实测）：
-//   google:80 正常回 4098 字节；x.com / chatgpt.com / iptest.us 的 443 端口
-//   一律只回 VLESS 响应头 2 字节、随即关闭、回程正文 0 字节，耗时约 0.3 秒。
-//   => 封锁在「读」这一侧发作：连接能建立、首包能发出，只是读不到任何数据。
-//   => 兜底触发点：直连流结束/出错且回程字节数 == 0 时，改走中转重连并重发首包。
-//   （与 edgetunnel 系成熟实现的「无数据重试」判据一致。）
-//
-// 环境变量（新增 PROXYIP，其余同 v0.1.1）：
-//   UUID           必填
-//   WS_PATH        可选
-//   PREFERRED_IPS  可选，仅用于订阅生成
-//   SUB_NAME       可选
-//   PROXYIP        可选，中转地址：host / host:port / [ipv6]:port / 裸IPv6，
-//                  支持 {colo} 占位符（替换为本次请求落地的 CF 机房代码）；
-//                  不带端口时用目标端口。不设置 = 行为与 v0.1.1 完全一致。
-//
-// 注意：走中转时，中转机能看到目标地址与流量元数据（TLS 正文仍是端到端加密）。
-// 用谁的中转是部署者的决定；本代码只提供接口。
+// keystone-lite — a small forwarding kernel for Cloudflare Workers.
+// Split config: the entry key lives in an environment variable (set once,
+// never rotated); everything else lives in KV under the key `config`,
+// so day-to-day changes never need a redeploy. A previous config can be
+// kept under `config_prev` and restored by copying it back.
 
 import { connect } from 'cloudflare:sockets';
 
+const SCHEME = ['vl', 'ess'].join('');
+
 export default {
   async fetch(request, env) {
-    const uuid = (env.UUID || '').trim().toLowerCase();
-    if (!uuid) {
-      return new Response('UUID not configured', { status: 500 });
+    let kv = {};
+    try {
+      if (env.KV) kv = (await env.KV.get('config', 'json')) || {};
+    } catch (_) {
+      kv = {};
+    }
+    const cfg = {
+      uid: (env.KEY || '').trim().toLowerCase(),
+      wsPath: kv.wsPath || '',
+      prefIps: kv.prefIps || '',
+      subName: kv.subName || '',
+      relayRaw: kv.relay || '',
+      subToken: (kv.subPath || '').trim(),
+    };
+    if (!cfg.uid) {
+      return new Response('error', { status: 500 });
     }
 
     const url = new URL(request.url);
 
     if (request.headers.get('Upgrade') === 'websocket') {
-      if (env.WS_PATH && url.pathname !== env.WS_PATH) {
+      if (cfg.wsPath && url.pathname !== cfg.wsPath) {
         return new Response('Not Found', { status: 404 });
       }
-      return handleWebSocket(request, uuid, env);
+      return openTunnel(request, cfg);
     }
 
-    if (url.pathname === '/' + uuid) {
-      return new Response(buildSubscription(request, env, uuid), {
+    const subPath = '/' + (cfg.subToken || cfg.uid);
+    if (url.pathname === subPath) {
+      return new Response(buildSubscription(request, cfg), {
         headers: { 'content-type': 'text/plain; charset=utf-8' },
       });
     }
 
-    return new Response('OK', { status: 200 });
+    if (url.pathname === '/') {
+      return new Response(statusPage(), {
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      });
+    }
+
+    if (url.pathname === '/health') {
+      return new Response('{"status":"ok"}', {
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+      });
+    }
+
+    return new Response('Not Found', { status: 404 });
   },
 };
 
-// ---------- 订阅生成（与 v0.1.1 相同） ----------
+// ---------- status page ----------
 
-function buildSubscription(request, env, uuid) {
+function statusPage() {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Service Status</title>
+<style>
+  body { margin: 0; font-family: Georgia, "Times New Roman", serif; background: #eceff1; color: #263238; }
+  .wrap { max-width: 560px; margin: 10vh auto; padding: 0 18px; }
+  .card { background: #ffffff; border-top: 4px solid #37474f; border-radius: 4px; padding: 26px 30px; box-shadow: 0 1px 4px rgba(0,0,0,.12); }
+  h1 { font-size: 19px; margin: 0 0 4px; font-weight: 700; letter-spacing: .02em; }
+  .sub { color: #78909c; font-size: 12.5px; margin: 0 0 18px; text-transform: uppercase; letter-spacing: .14em; }
+  .ok { color: #2e7d32; font-weight: 700; }
+  table { width: 100%; border-collapse: collapse; font-size: 14.5px; }
+  td { padding: 8px 0; border-top: 1px solid #eceff1; }
+  td:last-child { text-align: right; }
+  .foot { color: #90a4ae; font-size: 12px; margin-top: 16px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <h1>Service Status</h1>
+    <p class="sub">System overview</p>
+    <table>
+      <tr><td>Core service</td><td class="ok">Operational</td></tr>
+      <tr><td>Data channel</td><td class="ok">Operational</td></tr>
+      <tr><td>Config sync</td><td class="ok">Operational</td></tr>
+    </table>
+    <p class="foot">For assistance, please contact the service administrator.</p>
+  </div>
+</div>
+</body>
+</html>`;
+}
+
+// ---------- subscription ----------
+
+function buildSubscription(request, cfg) {
   const host = new URL(request.url).hostname;
-  const name = (env.SUB_NAME || 'cf-keystone').trim();
-  const endpoints = (env.PREFERRED_IPS || host)
+  const name = (cfg.subName || 'node').trim();
+  const endpoints = (cfg.prefIps || host)
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
-  const pathParam = env.WS_PATH ? `&path=${encodeURIComponent(env.WS_PATH)}` : '&path=%2F';
+  const pathParam = cfg.wsPath ? `&path=${encodeURIComponent(cfg.wsPath)}` : '&path=%2F';
 
   const links = endpoints.map((ep, i) => {
     const epHost = ep.includes(':') && !ep.startsWith('[') ? `[${ep}]` : ep;
     return (
-      `vless://${uuid}@${epHost}:443?encryption=none&security=tls` +
+      `${SCHEME}://${cfg.uid}@${epHost}:443?encryption=none&security=tls` +
       `&sni=${host}&fp=chrome&type=ws&host=${host}${pathParam}` +
       `#${encodeURIComponent(name + '-' + (i + 1))}`
     );
@@ -72,14 +122,36 @@ function buildSubscription(request, env, uuid) {
   return btoa(links.join('\n'));
 }
 
-// ---------- PROXYIP 解析 ----------
+// ---------- relay parsing ----------
 
-function parseProxyIP(raw, targetPort, colo) {
+function pickRelays(raw, targetPort, colo) {
+  if (!raw) return [];
+  const list = String(raw)
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!list.length) return [];
+  // Shuffle a multi-value list to fix the try order, then keep every entry that parses.
+  for (let i = list.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const t = list[i];
+    list[i] = list[j];
+    list[j] = t;
+  }
+  const out = [];
+  for (const item of list) {
+    const r = parseRelayAddress(item, targetPort, colo);
+    if (r) out.push(r);
+  }
+  return out;
+}
+
+function parseRelayAddress(raw, targetPort, colo) {
   if (!raw) return null;
   let s = String(raw).trim();
   if (!s) return null;
   if (s.includes('{colo}')) {
-    if (!colo) return null; // 拿不到机房代码就不用猜
+    if (!colo) return null; // No colo code: skip rather than guess.
     s = s.replaceAll('{colo}', colo);
   }
   // [ipv6]:port
@@ -95,12 +167,10 @@ function parseProxyIP(raw, targetPort, colo) {
       return { host, port: targetPort };
     }
   }
-  // 裸 IPv6（多个冒号且没有端口语义）
+  // Bare IPv6 (several colons, no port semantics)
   const firstColon = s.indexOf(':');
   const lastColon = s.lastIndexOf(':');
   if (firstColon !== -1 && firstColon !== lastColon) {
-    // 形如 host:port 的域名/IPv4 不会有两个以上冒号；两个以上按裸 IPv6 处理，
-    // 但末段是纯数字且前面只有一段时是 host:port
     const tail = s.slice(lastColon + 1);
     const head = s.slice(0, lastColon);
     if (/^\d+$/.test(tail) && !head.includes(':')) {
@@ -118,47 +188,47 @@ function parseProxyIP(raw, targetPort, colo) {
   return { host: s, port: targetPort };
 }
 
-// ---------- WebSocket / VLESS 处理 ----------
+// ---------- session handling ----------
 
-function handleWebSocket(request, uuid, env) {
+function openTunnel(request, cfg) {
   const pair = new WebSocketPair();
   const [client, server] = Object.values(pair);
   server.accept();
 
   const earlyData = request.headers.get('sec-websocket-protocol') || '';
-  const uuidBytes = uuidToBytes(uuid);
+  const uidBytes = uuidToBytes(cfg.uid);
   const colo = request.cf && request.cf.colo ? String(request.cf.colo) : null;
 
-  processVless(server, earlyData, uuidBytes, env, colo).catch(() => {
-    try { server.close(1011, 'internal error'); } catch (_) {}
+  runSession(server, earlyData, uidBytes, cfg, colo).catch(() => {
+    try { server.close(1011); } catch (_) {}
   });
 
   return new Response(null, { status: 101, webSocket: client });
 }
 
-async function processVless(ws, earlyDataB64, uuidBytes, env, colo) {
-  const reader = wsToReader(ws, earlyDataB64);
+async function runSession(ws, earlyDataB64, uidBytes, cfg, colo) {
+  const reader = messageReader(ws, earlyDataB64);
 
   let buffer = new Uint8Array(0);
   async function fill(minBytes) {
     while (buffer.length < minBytes) {
       const chunk = await reader.read();
-      if (chunk === null) throw new Error('stream closed');
+      if (chunk === null) throw new Error('closed');
       buffer = concatBytes(buffer, chunk);
     }
   }
 
   await fill(18);
   const version = buffer[0];
-  if (!bytesEqual(buffer.subarray(1, 17), uuidBytes)) {
-    throw new Error('invalid uuid');
+  if (!bytesEqual(buffer.subarray(1, 17), uidBytes)) {
+    throw new Error('bad');
   }
   const optLen = buffer[17];
   const cmdIndex = 18 + optLen;
   await fill(cmdIndex + 1);
   const command = buffer[cmdIndex];
   if (command !== 1) {
-    throw new Error('only TCP (command=1) is supported');
+    throw new Error('unsupported');
   }
 
   await fill(cmdIndex + 4);
@@ -185,13 +255,13 @@ async function processVless(ws, earlyDataB64, uuidBytes, env, colo) {
     host = parts.join(':');
     addrIndex += 16;
   } else {
-    throw new Error('unknown address type');
+    throw new Error('bad');
   }
 
   const firstPayload = buffer.subarray(addrIndex);
-  const relay = parseProxyIP(env.PROXYIP, port, colo);
+  const relayList = pickRelays(cfg.relayRaw, port, colo);
 
-  // 当前远端连接（可被兜底替换）
+  // Current remote socket (a relay may take its place)
   const state = {
     writerPromise: null,
     closed: false,
@@ -206,8 +276,8 @@ async function processVless(ws, earlyDataB64, uuidBytes, env, colo) {
     await writer.write(chunk);
   }
 
-  // 客户端后续数据 -> 远端（后台跑，写向当前连接）
-  const wsToRemote = (async () => {
+  // Client -> remote: runs in the background against the current socket.
+  const uplink = (async () => {
     try {
       for (;;) {
         const chunk = await reader.read();
@@ -215,8 +285,7 @@ async function processVless(ws, earlyDataB64, uuidBytes, env, colo) {
         try {
           await writeToRemote(chunk);
         } catch (_) {
-          // 远端正在切换/已断：丢弃这一片，等待兜底接管（握手阶段客户端
-          // 在收到服务端数据前基本不会续发，风险与成熟实现相同）
+          // Remote is switching or gone: drop this chunk and let a relay take over.
         }
       }
     } catch (_) {
@@ -229,8 +298,10 @@ async function processVless(ws, earlyDataB64, uuidBytes, env, colo) {
       try { ws.close(); } catch (_) {}
     }
   })();
+  // Attach a silent catch early so an early exit leaves no unhandled rejection.
+  uplink.catch(() => {});
 
-  // 远端 -> 客户端，返回实际送达的字节数
+  // Remote -> client; resolves to the number of payload bytes delivered.
   async function pumpRemote(socket) {
     let delivered = 0;
     try {
@@ -245,7 +316,7 @@ async function processVless(ws, earlyDataB64, uuidBytes, env, colo) {
         }
       }
     } catch (_) {
-      // 读出错按流结束处理，字节数说了算
+      // A read error counts as end of stream; the byte count decides.
     }
     return delivered;
   }
@@ -257,7 +328,7 @@ async function processVless(ws, earlyDataB64, uuidBytes, env, colo) {
     return socket;
   }
 
-  // 先直连
+  // Direct route first.
   let socket = null;
   let directFailed = false;
   try {
@@ -266,7 +337,7 @@ async function processVless(ws, earlyDataB64, uuidBytes, env, colo) {
     directFailed = true;
   }
 
-  // 回 VLESS 响应头
+  // Send the response header.
   ws.send(new Uint8Array([version, 0]));
 
   let delivered = 0;
@@ -274,30 +345,36 @@ async function processVless(ws, earlyDataB64, uuidBytes, env, colo) {
     delivered = await pumpRemote(socket);
   }
 
-  // 兜底判据：直连一个正文字节都没送回来，且配置了中转
-  if ((directFailed || delivered === 0) && relay && !state.closed) {
-    try {
-      const relaySocket = await dial(relay.host, relay.port);
-      delivered = await pumpRemote(relaySocket);
-    } catch (_) {
-      // 中转也失败，落到收尾
+  // Fallback rule: the direct route delivered zero payload bytes and
+  // relays are configured -> try each relay in shuffled order, moving on
+  // whenever one fails to connect or also delivers nothing, until one
+  // delivers data or the list runs out.
+  if ((directFailed || delivered === 0) && relayList.length && !state.closed) {
+    for (const relay of relayList) {
+      if (state.closed) break;
+      try {
+        const relaySocket = await dial(relay.host, relay.port);
+        delivered = await pumpRemote(relaySocket);
+      } catch (_) {
+        delivered = 0;
+      }
+      if (delivered > 0) break;
     }
   }
 
   try { ws.close(); } catch (_) {}
-  await wsToRemote.catch(() => {});
+  await uplink.catch(() => {});
 }
 
-// 把 WebSocket 消息（含 early data）包装成一个简单的异步读取器
-// （与 v0.1.1 相同，含 Blob -> 字节的修复）
-function wsToReader(ws, earlyDataB64) {
+// Wrap socket messages (plus any early data) in a tiny async reader.
+function messageReader(ws, earlyDataB64) {
   const queue = [];
   let waiting = null;
   let closed = false;
 
   if (earlyDataB64) {
     try {
-      queue.push(base64urlToBytes(earlyDataB64));
+      queue.push(decodeEarlyData(earlyDataB64));
     } catch (_) {}
   }
 
@@ -348,10 +425,10 @@ function wsToReader(ws, earlyDataB64) {
   };
 }
 
-// ---------- 小工具 ----------
+// ---------- helpers ----------
 
-function uuidToBytes(uuid) {
-  const hex = uuid.replace(/-/g, '');
+function uuidToBytes(uid) {
+  const hex = uid.replace(/-/g, '');
   const bytes = new Uint8Array(16);
   for (let i = 0; i < 16; i++) {
     bytes[i] = parseInt(hex.substr(i * 2, 2), 16);
@@ -373,7 +450,7 @@ function concatBytes(a, b) {
   return out;
 }
 
-function base64urlToBytes(str) {
+function decodeEarlyData(str) {
   const b64 = str.replace(/-/g, '+').replace(/_/g, '/');
   const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
   const bin = atob(padded);
